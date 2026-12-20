@@ -118,7 +118,10 @@ class TestDashboardAPI(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=5) as resp:
                 return resp.status, resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            return exc.code, exc.read().decode("utf-8")
+            try:
+                return exc.code, exc.read().decode("utf-8")
+            finally:
+                exc.close()
 
     def test_html_and_api_state_surface_new_panels(self) -> None:
         status, html = self._req("/")
@@ -127,6 +130,7 @@ class TestDashboardAPI(unittest.TestCase):
         self.assertIn("Named Reviewer Verdict", html)
         self.assertIn("Cross-Day Reflection (dream.md)", html)
         self.assertIn("Founder-Proxy Triage", html)
+        self.assertIn("draftAnswers", html)
 
         status, raw = self._req("/api/state")
         self.assertEqual(status, 200)
@@ -145,6 +149,12 @@ class TestDashboardAPI(unittest.TestCase):
         # Missing CSRF header -> 403
         st_no_csrf, _ = self._req("/api/projects/demo/dream", method="POST", body={"dry_run": True}, csrf=False)
         self.assertEqual(st_no_csrf, 403)
+
+        # Invalid numeric params return 400 (never 500)
+        st_bad_days, _ = self._req("/api/projects/demo/dream", method="POST", body={"days": "not-an-int"})
+        self.assertEqual(st_bad_days, 400)
+        st_bad_idx, _ = self._req("/api/projects/demo/answer", method="POST", body={"index": "nope", "answer": "yes"})
+        self.assertEqual(st_bad_idx, 400)
 
         # Dream endpoint
         st_dream, raw_dream = self._req("/api/projects/demo/dream", method="POST", body={"dry_run": True})
@@ -168,19 +178,28 @@ class TestDashboardAPI(unittest.TestCase):
         self.assertEqual(st_tr, 200)
         self.assertEqual(len(json.loads(raw_tr)["triage"]), 1)
 
-        # Answer endpoint (isolated ledger)
+        # Answer endpoint (isolated ledger) — verify question-text matching beats stale index
+        st_path = self.repo / "omega" / "state.json"
+        st_two = json.loads(st_path.read_text(encoding="utf-8"))
+        st_two["questions_for_founder"] = ["First unrelated question?", "Should we drop the legacy auth table?"]
+        st_path.write_text(json.dumps(st_two), encoding="utf-8")
+
         orig_rec = decisions.record_decision
         with mock.patch("lib.decisions.record_decision", side_effect=lambda **kw: orig_rec(**kw, ledger_path=self.ledger_path)):
             st_ans, raw_ans = self._req(
                 "/api/projects/demo/answer",
                 method="POST",
-                body={"index": 0, "answer": "Keep the legacy auth table for 30 days."},
+                body={
+                    "index": 0,  # stale index pointing at "First unrelated question?"
+                    "question": "Should we drop the legacy auth table?",
+                    "answer": "Keep the legacy auth table for 30 days.",
+                },
             )
             self.assertEqual(st_ans, 200)
             self.assertTrue(json.loads(raw_ans)["ok"])
 
-        st_after = json.loads((self.repo / "omega" / "state.json").read_text(encoding="utf-8"))
-        self.assertEqual(st_after["questions_for_founder"], [])
+        st_after = json.loads(st_path.read_text(encoding="utf-8"))
+        self.assertEqual(st_after["questions_for_founder"], ["First unrelated question?"])
         self.assertEqual(len(st_after["founder_answers"]), 1)
 
 

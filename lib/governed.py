@@ -160,10 +160,24 @@ def run_workspace_path_check(
     }
 
 
+def resolve_claim_session(project_name: str, explicit_session: str = "") -> str:
+    """Resolve a durable session ID for `bin/aw claim` (always non-empty)."""
+    cleaned = str(explicit_session or "").strip()
+    if cleaned:
+        return cleaned
+    for env_key in ("AW_SESSION_ID", "AW_ROOT_SESSION_ID", "OMP_ROOT_RUN_ID"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    slug = "".join(c if (c.isalnum() or c in "-_.") else "-" for c in (project_name or "default")).strip(".-") or "default"
+    return f"omega:{slug}"
+
+
 def run_claim(
     ticket: str,
     *,
     surface: str = "omega",
+    session: str = "",
     check_only: bool = False,
     release: bool = False,
     operator_root: Path | None = None,
@@ -176,6 +190,7 @@ def run_claim(
             "ok": True,
             "skipped": True,
             "ticket": "",
+            "session": "",
             "exit_code": 0,
             "held_by_other": False,
             "output": "no ticket configured",
@@ -189,6 +204,7 @@ def run_claim(
             "ok": False,
             "skipped": False,
             "ticket": ticket_clean,
+            "session": session,
             "exit_code": 127,
             "held_by_other": False,
             "output": "",
@@ -200,8 +216,11 @@ def run_claim(
         cmd.append("--check")
     elif release:
         cmd.append("--release")
-    if surface:
+    if surface and not check_only and not release:
         cmd.extend(["--surface", surface])
+    session_clean = str(session or "").strip()
+    if session_clean:
+        cmd.extend(["--session", session_clean])
     cmd.append(ticket_clean)
 
     try:
@@ -217,6 +236,7 @@ def run_claim(
             "ok": False,
             "skipped": False,
             "ticket": ticket_clean,
+            "session": session_clean,
             "exit_code": 1,
             "held_by_other": False,
             "output": "",
@@ -225,12 +245,14 @@ def run_claim(
 
     stdout = (proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()
-    held_by_other = proc.returncode == 3
+    # aw-claim exits 3 on --check foreign claim, and 1 on acquire foreign claim refusal.
+    held_by_other = (proc.returncode == 3) or (not check_only and not release and proc.returncode == 1)
     ok = proc.returncode == 0
     return {
         "ok": ok,
         "skipped": False,
         "ticket": ticket_clean,
+        "session": session_clean,
         "exit_code": proc.returncode,
         "held_by_other": held_by_other,
         "output": stdout,
@@ -390,10 +412,17 @@ def prepare_governed_start(
         )
 
     ticket_clean = str(ticket or "").strip()
-    claim_check: dict[str, Any] = {"ok": True, "skipped": True, "ticket": ticket_clean}
-    claim_acquire: dict[str, Any] = {"ok": True, "skipped": True, "ticket": ticket_clean}
+    claim_session = resolve_claim_session(project_name) if ticket_clean else ""
+    claim_check: dict[str, Any] = {"ok": True, "skipped": True, "ticket": ticket_clean, "session": claim_session}
+    claim_acquire: dict[str, Any] = {"ok": True, "skipped": True, "ticket": ticket_clean, "session": claim_session}
     if ticket_clean:
-        claim_check = run_claim(ticket_clean, surface="omega", check_only=True, operator_root=op_root)
+        claim_check = run_claim(
+            ticket_clean,
+            surface="omega",
+            session=claim_session,
+            check_only=True,
+            operator_root=op_root,
+        )
         if claim_check.get("held_by_other"):
             raise ValueError(
                 f"Governed start refused: {ticket_clean} is claimed by another live session "
@@ -402,7 +431,13 @@ def prepare_governed_start(
         if not claim_check["ok"]:
             warnings.append(f"aw claim --check returned exit {claim_check['exit_code']}: {claim_check['error']}")
         if not dry_run:
-            claim_acquire = run_claim(ticket_clean, surface="omega", check_only=False, operator_root=op_root)
+            claim_acquire = run_claim(
+                ticket_clean,
+                surface="omega",
+                session=claim_session,
+                check_only=False,
+                operator_root=op_root,
+            )
             if not claim_acquire["ok"]:
                 raise ValueError(f"Governed aw claim failed for {ticket_clean}: {claim_acquire['error']}")
 
@@ -420,6 +455,7 @@ def prepare_governed_start(
         "workspace": workspace,
         "workspace_registered": registered,
         "ticket": ticket_clean,
+        "claim_session": claim_session,
         "path_check": path_check,
         "claim_check": claim_check,
         "claim_acquire": claim_acquire,

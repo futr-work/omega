@@ -3283,6 +3283,7 @@ while true; do
 
   # Pre-iteration hook: assign builder persona, refresh Kanister context-brief,
   # triage founder questions via Founder-Proxy, and prepare dream.md + brief addendum.
+  HOOKS_LOG="$LOGS_DIR/$ITER_TAG-hooks.log"
   PRE_ADDENDUM_FILE="$LOGS_DIR/$ITER_TAG-addendum.md"
   rm -f "$PRE_ADDENDUM_FILE"
   BUILDER_PERSONA=""
@@ -3291,7 +3292,7 @@ while true; do
     if [[ "$DRY_RUN" == "1" ]]; then
       PRE_HOOK_ARGS+=(--dry-run)
     fi
-    PRE_HOOK_JSON="$(python3 "$HOOKS_SCRIPT" "${PRE_HOOK_ARGS[@]}" 2>/dev/null || true)"
+    PRE_HOOK_JSON="$(python3 "$HOOKS_SCRIPT" "${PRE_HOOK_ARGS[@]}" 2>>"$HOOKS_LOG" || true)"
     if [[ -n "$PRE_HOOK_JSON" ]]; then
       BUILDER_PERSONA="$(printf '%s' "$PRE_HOOK_JSON" | jq -r '.builder // ""' 2>/dev/null || true)"
     fi
@@ -3538,6 +3539,9 @@ PY
   # Post-gate hook: Kestrel secret-sentinel (always fail-closed) + named persona reviewer
   NAMED_REVIEW_JSON=""
   SAFETY_VIOLATION_FLAG="0"
+  VERIFIER_LOG="$LOGS_DIR/$ITER_TAG-verifier.log"
+  VERIFIER_JSON=""
+  VERIFIER_FAIL_REASON=""
   if [[ -f "$HOOKS_SCRIPT" && "$GATE_STATUS" == "GREEN" && -n "$BEFORE_HEAD" ]]; then
     POST_GATE_ARGS=(post-gate --repo "$REPO_DIR" --work-dir "$WORK_DIR" --project "$PROJECT_NAME" --before-head "$BEFORE_HEAD" --iteration "$NEXT_ITER")
     if [[ "$DRY_RUN" == "1" ]]; then
@@ -3552,7 +3556,7 @@ PY
     if [[ "$NAMED_REVIEW_STRICT" == "1" ]]; then
       POST_GATE_ARGS+=(--strict)
     fi
-    NAMED_REVIEW_JSON="$(python3 "$HOOKS_SCRIPT" "${POST_GATE_ARGS[@]}" 2>/dev/null || true)"
+    NAMED_REVIEW_JSON="$(python3 "$HOOKS_SCRIPT" "${POST_GATE_ARGS[@]}" 2>>"$HOOKS_LOG" || true)"
     if [[ -n "$NAMED_REVIEW_JSON" ]]; then
       NR_BLOCKED="$(printf '%s' "$NAMED_REVIEW_JSON" | jq -r '.blocked // false' 2>/dev/null || echo false)"
       NR_SAFETY="$(printf '%s' "$NAMED_REVIEW_JSON" | jq -r '.safety_violation // false' 2>/dev/null || echo false)"
@@ -3576,9 +3580,6 @@ PY
   fi
 
   # Optional cross-family SHA-pinned read-only verifier hook (runs only after gate.sh passes)
-  VERIFIER_LOG="$LOGS_DIR/$ITER_TAG-verifier.log"
-  VERIFIER_JSON=""
-  VERIFIER_FAIL_REASON=""
   if [[ "$GATE_STATUS" == "GREEN" && -n "$VERIFIER_CMD" ]]; then
     update_state_field "phase=qa"
     VERIFIER_JSON="$(run_verifier_hook "$WORK_DIR" "$VERIFIER_CMD" "$CURRENT_BRANCH" "$NEXT_ITER" "$VERIFIER_TIMEOUT" "$VERIFIER_LOG" "${EFFECTIVE_ENV_ALLOW:-}" "$STATE_FILE")"
@@ -3946,7 +3947,7 @@ PY
         POST_ITER_ARGS+=(--runtime-root "$AW_RUNTIME_ROOT_VAL")
       fi
     fi
-    python3 "$HOOKS_SCRIPT" "${POST_ITER_ARGS[@]}" >/dev/null 2>&1 || true
+    python3 "$HOOKS_SCRIPT" "${POST_ITER_ARGS[@]}" >/dev/null 2>>"$HOOKS_LOG" || true
   fi
 
   if [[ "$ADV_ESCALATED" == "1" ]]; then
@@ -4766,6 +4767,26 @@ def stop_one(name: str, repo: Path, force: bool = False) -> None:
         st = load_json(state_path, {})
         if isinstance(st, dict):
             st["desired_running"] = False
+            gov = st.get("governed")
+            if isinstance(gov, dict) and gov.get("enabled") and gov.get("ticket"):
+                claim_acq = gov.get("claim_acquire") if isinstance(gov.get("claim_acquire"), dict) else {}
+                if claim_acq.get("ok") and not claim_acq.get("skipped"):
+                    try:
+                        _ensure_omega_lib_path()
+                        from lib.governed import resolve_claim_session, run_claim
+
+                        sess = str(gov.get("claim_session") or resolve_claim_session(name))
+                        op_root = Path(gov["operator_root"]) if gov.get("operator_root") else None
+                        rel = run_claim(
+                            str(gov["ticket"]),
+                            session=sess,
+                            release=True,
+                            operator_root=op_root,
+                        )
+                        gov["claim_release"] = rel
+                        st["governed"] = gov
+                    except Exception:
+                        pass
             save_json(state_path, st)
     pid_file = omega_dir / "runner.pid"
     killed = False

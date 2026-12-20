@@ -183,7 +183,36 @@ class TestGovernedBridge(unittest.TestCase):
                 )
                 self.assertTrue(ok_info["enabled"])
                 self.assertEqual(ok_info["workspace"], "demo")
+                self.assertEqual(ok_info["claim_session"], "omega:demo")
                 self.assertTrue(ok_info["claim_acquire"]["ok"])
+
+    def test_run_claim_passes_session_handles_acquire_exit_1_and_release(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            op_root = Path(td) / "op"
+            log_file = Path(td) / "aw.log"
+            _make_fake_aw(
+                op_root,
+                f'echo "$*" >> "{log_file}"\n'
+                'if [[ "$*" != *"--session"* ]]; then echo "missing session" >&2; exit 2; fi\n'
+                'if [[ "$*" == *"--check"* && "$*" == *"--surface"* ]]; then echo "unexpected surface on check" >&2; exit 64; fi\n'
+                'if [[ "$*" == *"owner/repo#55"* && "$*" != *"--check"* && "$*" != *"--release"* ]]; then echo "refused" >&2; exit 1; fi\n'
+                'echo "ok"; exit 0',
+            )
+            sess = governed.resolve_claim_session("my proj!")
+            self.assertEqual(sess, "omega:my-proj")
+
+            chk = governed.run_claim("owner/repo#55", session=sess, check_only=True, operator_root=op_root)
+            self.assertTrue(chk["ok"])
+
+            refused = governed.run_claim("owner/repo#55", session=sess, check_only=False, operator_root=op_root)
+            self.assertFalse(refused["ok"])
+            self.assertTrue(refused["held_by_other"])
+            self.assertEqual(refused["exit_code"], 1)
+
+            rel = governed.run_claim("owner/repo#55", session=sess, release=True, operator_root=op_root)
+            self.assertTrue(rel["ok"])
+            logged = log_file.read_text(encoding="utf-8")
+            self.assertIn("--release --session omega:my-proj owner/repo#55", logged)
 
 
 if __name__ == "__main__":

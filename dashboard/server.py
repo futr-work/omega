@@ -367,7 +367,19 @@ function fmtTok(n) {
   return String(v);
 }
 
+const draftAnswers = {};
+
 function render(data) {
+  const activeEl = document.activeElement;
+  const activeId = (activeEl && activeEl.tagName === 'INPUT' && activeEl.id && activeEl.id.startsWith('ans-')) ? activeEl.id : null;
+  const selStart = activeId ? activeEl.selectionStart : null;
+  const selEnd = activeId ? activeEl.selectionEnd : null;
+  document.querySelectorAll('.triage-input input[id^="ans-"]').forEach(el => {
+    if (el.dataset.dirty === '1' || el.id === activeId) {
+      draftAnswers[el.id] = el.value;
+    }
+  });
+
   const projects = data.projects || [];
   document.getElementById('stProjects').textContent = projects.length;
   document.getElementById('stIters').textContent = projects.reduce((a, p) => a + (p.iteration || 0), 0);
@@ -475,7 +487,7 @@ function render(data) {
               ${t.reasoning ? `<div class="sub" style="margin-top:3px;color:#b8a7e8;">${esc(t.reasoning)}</div>` : ''}
               ${t.answer ? `<div class="sub" style="margin-top:3px;color:var(--green);">Proxy suggestion: ${esc(t.answer)}</div>` : ''}
               <div class="triage-input">
-                <input id="${inputId}" type="text" placeholder="Type founder decision..." value="${esc(t.answer || '')}" />
+                <input id="${inputId}" type="text" placeholder="Type founder decision..." value="${esc(draftAnswers[inputId] !== undefined ? draftAnswers[inputId] : (t.answer || ''))}" ${draftAnswers[inputId] !== undefined ? 'data-dirty="1"' : ''} />
                 <button class="btn-xs" data-action="answer" data-project="${esc(p.name)}" data-index="${esc(t.index ?? idx)}" data-input-id="${inputId}" data-question="${esc(t.question)}">Answer</button>
               </div>
             </div>`;
@@ -541,7 +553,25 @@ function render(data) {
       </div>
     </div>`;
   }).join('')}</div>`;
+
+  if (activeId) {
+    const restored = document.getElementById(activeId);
+    if (restored) {
+      restored.focus();
+      try {
+        if (selStart != null && selEnd != null) restored.setSelectionRange(selStart, selEnd);
+      } catch (_) {}
+    }
+  }
 }
+
+document.getElementById('projectsContainer').addEventListener('input', (ev) => {
+  const inp = ev.target.closest('input[id^="ans-"]');
+  if (inp) {
+    inp.dataset.dirty = '1';
+    draftAnswers[inp.id] = inp.value;
+  }
+});
 
 document.getElementById('projectsContainer').addEventListener('click', (ev) => {
   const btn = ev.target.closest('button[data-action]');
@@ -563,6 +593,7 @@ document.getElementById('projectsContainer').addEventListener('click', (ev) => {
     const inp = document.getElementById(btn.dataset.inputId || '');
     const ans = inp ? inp.value.trim() : '';
     if (ans) {
+      delete draftAnswers[btn.dataset.inputId || ''];
       answerQuestion(name, Number(btn.dataset.index || 0), btn.dataset.question || '', ans);
     }
   }
@@ -892,17 +923,30 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._is_valid_registered_name(name, reg):
                     self._send_json({"ok": False, "error": f"Unknown registered project: {name}"}, 404)
                     return
+                try:
+                    days_val = int(body.get("days", 7) if body.get("days") not in (None, "") else 7)
+                    max_lines_val = int(body.get("max_lines", 40) if body.get("max_lines") not in (None, "") else 40)
+                except (TypeError, ValueError):
+                    self._send_json({"ok": False, "error": "days and max_lines must be integers"}, 400)
+                    return
+                if days_val < 1 or max_lines_val < 5:
+                    self._send_json({"ok": False, "error": "days must be >= 1 and max_lines must be >= 5"}, 400)
+                    return
                 repo = Path(reg["projects"][name]["path"])
                 OMEGA._ensure_omega_lib_path()
                 from lib.dreamer import run_dream
 
-                res = run_dream(
-                    repo,
-                    project=name,
-                    days=int(body.get("days", 7) or 7),
-                    dry_run=bool(body.get("dry_run", True)),
-                    max_lines=int(body.get("max_lines", 40) or 40),
-                )
+                try:
+                    res = run_dream(
+                        repo,
+                        project=name,
+                        days=days_val,
+                        dry_run=bool(body.get("dry_run", True)),
+                        max_lines=max_lines_val,
+                    )
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 500)
+                    return
                 self._send_json({"ok": True, "result": res})
                 return
             if action == "autonomy":
@@ -982,9 +1026,14 @@ class Handler(BaseHTTPRequestHandler):
                 st = OMEGA.load_json(state_path, {}) if state_path.exists() else {}
                 if not isinstance(st, dict):
                     st = {}
-                idx = int(body.get("index", 0) or 0)
+                try:
+                    idx = int(body.get("index", 0) if body.get("index") not in (None, "") else 0)
+                except (TypeError, ValueError):
+                    self._send_json({"ok": False, "error": "index must be an integer"}, 400)
+                    return
                 q_list = st.get("questions_for_founder") if isinstance(st.get("questions_for_founder"), list) else []
-                q_text = str(body.get("question") or "").strip()
+                explicit_q_text = str(body.get("question") or "").strip()
+                q_text = explicit_q_text
                 if not q_text and 0 <= idx < len(q_list):
                     item = q_list[idx]
                     q_text = item.get("question", str(item)) if isinstance(item, dict) else str(item)
@@ -1007,9 +1056,17 @@ class Handler(BaseHTTPRequestHandler):
                     answers = st.setdefault("founder_answers", [])
                     if isinstance(answers, list):
                         answers.append({"question": q_text, "answer": ans_text, "source": "dashboard", "ts": rec["timestamp"]})
-                    if 0 <= idx < len(q_list):
+                    popped = False
+                    if explicit_q_text:
+                        for i, item in enumerate(q_list):
+                            item_q = (item.get("question", str(item)) if isinstance(item, dict) else str(item)).strip()
+                            if item_q == explicit_q_text:
+                                q_list.pop(i)
+                                popped = True
+                                break
+                    if not popped and 0 <= idx < len(q_list):
                         q_list.pop(idx)
-                        st["questions_for_founder"] = q_list
+                    st["questions_for_founder"] = q_list
                     st["updated_at"] = OMEGA.now_iso()
                     OMEGA.save_json(state_path, st)
                 self._send_json({"ok": True, "decision": rec})

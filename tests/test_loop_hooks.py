@@ -65,15 +65,19 @@ class TestLoopHooks(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertTrue(res["has_dream"])
             self.assertTrue(res["builder"])
+            self.assertIn("Co-authored-by:", res["builder_trailer"])
             self.assertTrue(addendum_path.is_file())
             txt = addendum_path.read_text(encoding="utf-8")
             self.assertIn("Keep handlers small", txt)
             self.assertIn(res["builder"], txt)
+            self.assertIn(res["builder_trailer"], txt)
 
             # Hard boundary question must stay escalated in state.json
             st = json.loads((omega_dir / "state.json").read_text(encoding="utf-8"))
             self.assertEqual(len(st["questions_for_founder"]), 1)
             self.assertEqual(st["last_triage"][0]["action"], "escalate")
+            self.assertTrue(st["builder_persona"]["role"])
+            self.assertEqual(st["builder_persona"]["git_trailer"], res["builder_trailer"])
 
     def test_post_gate_secret_sentinel_blocks_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -161,6 +165,10 @@ class TestLoopHooks(unittest.TestCase):
             ev = json.loads(Path(res["evidence_path"]).read_text(encoding="utf-8"))
             self.assertEqual(ev["ticket"], "hdiesel323/omega#1")
 
+            st_after = json.loads((omega_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertTrue(st_after["last_kanister_sync"]["ok"])
+            self.assertIn(st_after["last_kanister_sync"]["mode"], ("synced", "queued_offline", "dry_run"))
+
     def test_rendered_loop_script_valid_bash_and_wires_hooks(self) -> None:
         omega = _load_omega_cli()
         script = omega.render_loop_script()
@@ -168,6 +176,9 @@ class TestLoopHooks(unittest.TestCase):
         self.assertIn("pre-iter", script)
         self.assertIn("post-gate", script)
         self.assertIn("post-iter", script)
+        self.assertIn('HOOKS_LOG="$LOGS_DIR/$ITER_TAG-hooks.log"', script)
+        # Ensure VERIFIER_FAIL_REASON="" is initialized BEFORE post-gate sets "secret_sentinel"
+        self.assertLess(script.index('VERIFIER_FAIL_REASON=""'), script.index('VERIFIER_FAIL_REASON="secret_sentinel"'))
         proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 

@@ -107,7 +107,8 @@ def run_pre_iter(
     # 1. Deterministic named builder persona
     builder = assign_builder(project)
     builder_name = builder["name"]
-    builder_trailer = builder.get("git_trailer", "")
+    builder_role = str(builder.get("role") or builder.get("specialty") or "general")
+    builder_trailer = str(builder.get("trailer") or builder.get("git_trailer") or "")
 
     # 2. Refresh Kanister context brief (best-effort, offline-safe)
     brief_info: dict[str, Any] = {"ok": False}
@@ -178,7 +179,7 @@ def run_pre_iter(
     sections: list[str] = []
     persona_block = (
         f"## Assigned Builder Persona & Autonomy Tier\n"
-        f"- Builder: **{builder_name}** ({builder.get('specialty', 'general')})\n"
+        f"- Builder: **{builder_name}** ({builder_role})\n"
         f"- Autonomy Tier: **{tier}** — {autonomy.get('description', '')}\n"
     )
     if builder_trailer:
@@ -202,7 +203,8 @@ def run_pre_iter(
     if state_path.is_file():
         state["builder_persona"] = {
             "name": builder_name,
-            "specialty": builder.get("specialty", ""),
+            "role": builder_role,
+            "specialty": builder_role,
             "git_trailer": builder_trailer,
         }
         state["autonomy_tier"] = tier
@@ -426,9 +428,13 @@ def run_post_iter(
         evidence_path = str(ev_file)
 
     if state_path.is_file():
+        sync_status = str(sync_res.get("status") or sync_res.get("mode") or "")
+        sync_ok = sync_status in ("synced", "queued_offline", "dry_run") or bool(sync_res.get("ok"))
         state["last_kanister_sync"] = {
-            "ok": bool(sync_res.get("ok")),
-            "mode": sync_res.get("mode", ""),
+            "ok": sync_ok,
+            "mode": sync_status,
+            "status": sync_status,
+            "outbox_written": bool(sync_res.get("outbox_written", False)),
             "idempotency_key": sync_res.get("idempotency_key", ""),
             "iteration": iteration,
             "ts": _now_iso(),
