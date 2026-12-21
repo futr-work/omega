@@ -99,6 +99,42 @@ class TestParseSecondOpinionVerdict(unittest.TestCase):
         self.assertEqual(out["verdict"], "REJECTED")
         self.assertEqual(out["operator_verdicts"], [])
 
+    def test_markdown_formatted_verdicts_and_blockers(self) -> None:
+        # Bold value + bold None
+        out1 = parse_second_opinion_verdict("OPERATOR_VERDICT: **ACCEPT**\n\n### Blockers\n- **None.**\n")
+        self.assertEqual(out1["verdict"], "APPROVED")
+        self.assertEqual(out1["operator_verdicts"], ["ACCEPT"])
+        self.assertEqual(out1["findings"], [])
+
+        # Backtick value + H2 Blockers + multi-line bullet
+        out2 = parse_second_opinion_verdict(
+            "OPERATOR_VERDICT: `REJECT`\n\n## Blockers\n- SQL injection in `query()`\n  when raw input is passed.\n"
+        )
+        self.assertEqual(out2["verdict"], "REJECTED")
+        self.assertEqual(out2["operator_verdicts"], ["REJECT"])
+        self.assertEqual(out2["findings"], ["SQL injection in `query()` when raw input is passed."])
+
+        # Heading verdict + numbered blockers
+        out3 = parse_second_opinion_verdict(
+            "### OPERATOR_VERDICT: REVISE\n\n### Blockers\n1. First blocker\n2. Second blocker\n"
+        )
+        self.assertEqual(out3["verdict"], "REJECTED")
+        self.assertEqual(out3["operator_verdicts"], ["REVISE"])
+        self.assertEqual(out3["findings"], ["First blocker", "Second blocker"])
+
+    def test_both_providers_one_skipped_other_accept_fails_closed(self) -> None:
+        raw = (
+            "## Reviewer: `claude` (exit=0)\n\n"
+            "OPERATOR_VERDICT: ACCEPT\n\n"
+            "### Blockers\n- None.\n\n"
+            "## Reviewer: `codex` (exit=2)\n\n"
+            "[SKIPPED] codex CLI is not signed in\n"
+        )
+        out = parse_second_opinion_verdict(raw, require_all_reviewers=True)
+        self.assertEqual(out["verdict"], "REJECTED")
+        self.assertEqual(out["failed_reviewers"], ["codex (exit=2)"])
+        self.assertTrue(any("codex (exit=2)" in f for f in out["findings"]))
+
 
 class TestRunAdversarialReviewSecondOpinion(unittest.TestCase):
     def test_second_opinion_accept_and_saves_receipt(self) -> None:
@@ -137,7 +173,7 @@ class TestRunAdversarialReviewSecondOpinion(unittest.TestCase):
             self.assertEqual(res["engine"], "second-opinion:auto")
             self.assertIn("receipt_path", res)
             self.assertTrue(Path(res["receipt_path"]).is_file())
-            self.assertTrue(res["receipt_path"].endswith(f"iter-03-{after[:7]}.md"))
+            self.assertTrue(res["receipt_path"].endswith(f"omega/logs/reviews/iter-03-{after[:7]}.md"))
             self.assertEqual(len(so_calls), 1)
 
     def test_second_opinion_partial_nonzero_with_verdict_still_honored(self) -> None:
@@ -168,7 +204,8 @@ class TestRunAdversarialReviewSecondOpinion(unittest.TestCase):
 
             self.assertEqual(res["verdict"], "REJECTED")
             self.assertEqual(res["engine"], "second-opinion:both")
-            self.assertEqual(res["findings"], ["Broken invariant"])
+            self.assertIn("Broken invariant", res["findings"])
+            self.assertEqual(res["failed_reviewers"], ["codex (exit=2)"])
 
     def test_second_opinion_disabled_falls_back_to_agy(self) -> None:
         real_run = subprocess.run
@@ -203,12 +240,39 @@ class TestRunAdversarialReviewSecondOpinion(unittest.TestCase):
             _commit_change(repo, "app.py", "x = 5\n")
 
             with mock.patch("lib.reviewer.get_models_status", return_value={"local_ready": False}), \
-                 mock.patch("lib.reviewer.shutil.which", return_value=None), \
+                 mock.patch("lib.reviewer._resolve_second_opinion_bin", return_value=None), \
                  mock.patch.dict(os.environ, {"OMEGA_REVIEWER_ENGINE": "second-opinion"}):
                 res = run_adversarial_review(repo, before, iteration=1)
 
             self.assertEqual(res["verdict"], "REJECTED")
             self.assertEqual(res["engine"], "second-opinion-fail-closed")
+
+    def test_loop_hooks_forwards_receipt_path_and_verdicts(self) -> None:
+        from lib.loop_hooks import run_post_gate
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "omega").mkdir()
+            before = _init_git_repo_with_commit(repo)
+            _commit_change(repo, "app.py", "x = 9\n")
+
+            fake_review = {
+                "verdict": "APPROVED",
+                "reviewer": "Kestrel",
+                "reviewer_focus": "security",
+                "builder": "Atlas",
+                "summary": "Cross-family second-opinion passed (OPERATOR_VERDICT: ACCEPT).",
+                "findings": [],
+                "engine": "second-opinion:auto",
+                "receipt_path": str(repo / "omega/logs/reviews/iter-01-abc1234.md"),
+                "operator_verdicts": ["ACCEPT"],
+            }
+            with mock.patch("lib.loop_hooks.run_adversarial_review", return_value=fake_review):
+                res = run_post_gate(repo, repo, "demo", before, iteration=1, builder_name="Atlas")
+
+            self.assertEqual(res["verdict"], "APPROVED")
+            self.assertEqual(res.get("receipt_path"), fake_review["receipt_path"])
+            self.assertEqual(res.get("operator_verdicts"), ["ACCEPT"])
 
     def test_secret_sentinel_blocks_before_second_opinion(self) -> None:
         with tempfile.TemporaryDirectory() as td:

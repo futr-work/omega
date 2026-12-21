@@ -313,6 +313,10 @@ def run_post_gate(
             "blocked": blocked,
             "ts": _now_iso(),
         }
+        if review.get("receipt_path"):
+            result["receipt_path"] = str(review["receipt_path"])
+        if review.get("operator_verdicts"):
+            result["operator_verdicts"] = list(review["operator_verdicts"])
 
     if state_path.is_file():
         state["last_named_review"] = result

@@ -20,7 +20,11 @@ from lib.personas import (
     select_reviewer,
 )
 
-_VERDICT_RE = re.compile(r"^\s*(?:\*{0,2})OPERATOR_VERDICT(?:\*{0,2})\s*:\s*([A-Za-z]+)\b", re.MULTILINE | re.IGNORECASE)
+_VERDICT_RE = re.compile(
+    r"^\s*(?:#{1,4}\s+|[-*]\s+)?(?:\*{1,2}|_{1,2}|`)?OPERATOR_VERDICT(?:\*{1,2}|_{1,2}|`)?\s*:\s*(?:\*{1,2}|_{1,2}|`)?([A-Za-z]+)(?:\*{1,2}|_{1,2}|`)?\b",
+    re.MULTILINE | re.IGNORECASE,
+)
+_REVIEWER_HDR_RE = re.compile(r"^##\s+Reviewer:\s+`([^`]+)`\s+\(exit=(\d+)\)", re.MULTILINE)
 _NONE_BULLET_RE = re.compile(r"^(?:none|n/?a|no blockers?)\.?$", re.IGNORECASE)
 _VALID_SO_PROVIDERS = {"auto", "claude", "codex", "both"}
 
@@ -57,38 +61,54 @@ def parse_verdict(raw: str) -> dict[str, Any]:
     return {"verdict": verdict, "summary": raw[:300] or "Review completed.", "findings": []}
 
 
-def parse_second_opinion_verdict(raw: str) -> dict[str, Any]:
+def parse_second_opinion_verdict(raw: str, *, require_all_reviewers: bool = False) -> dict[str, Any]:
     """Parse markdown output from `second-opinion` into Omega's reviewer verdict schema.
 
-    Fails closed to REJECTED if no OPERATOR_VERDICT is found or if any reviewer section
-    returns anything other than ACCEPT (e.g., REVISE or REJECT).
+    Fails closed to REJECTED if no OPERATOR_VERDICT is found, if any reviewer section
+    returns anything other than ACCEPT (e.g., REVISE or REJECT), or if
+    `require_all_reviewers=True` and any reviewer section exited non-zero.
     """
     text = (raw or "").strip()
     verdicts = [m.group(1).upper() for m in _VERDICT_RE.finditer(text)]
+    failed_reviewers = [
+        f"{m.group(1)} (exit={m.group(2)})"
+        for m in _REVIEWER_HDR_RE.finditer(text)
+        if int(m.group(2)) != 0
+    ]
 
-    # Extract concrete blocker bullets under any `### Blockers...` section.
+    # Extract concrete blocker bullets (unordered, ordered, or multi-line) under any Blockers heading.
     findings: list[str] = []
     in_blockers = False
     for line in text.splitlines():
         stripped = line.strip()
-        if re.match(r"^#{2,3}\s+", stripped):
-            in_blockers = bool(re.match(r"^###\s+Blockers\b", stripped, re.IGNORECASE))
+        if re.match(r"^#{2,4}\s+", stripped):
+            in_blockers = bool(re.match(r"^#{2,4}\s+Blockers\b", stripped, re.IGNORECASE))
             continue
-        if in_blockers and re.match(r"^[-*]\s+", stripped):
-            item = re.sub(r"^[-*]\s+", "", stripped).strip()
-            cleaned = item.strip("() ")
+        if not in_blockers or not stripped:
+            continue
+        bullet_m = re.match(r"^(?:[-*+]|\d+[.)])\s+(.*)$", stripped)
+        if bullet_m:
+            item = bullet_m.group(1).strip()
+            cleaned = re.sub(r"[*_`]", "", item).strip("() ")
             if item and not _NONE_BULLET_RE.match(cleaned):
                 findings.append(item)
+        elif findings and (line.startswith("  ") or line.startswith("\t")):
+            findings[-1] = f"{findings[-1]} {stripped}"
 
     if not verdicts:
         return {
             "verdict": "REJECTED",
             "operator_verdicts": [],
+            "failed_reviewers": failed_reviewers,
             "summary": "second-opinion returned no OPERATOR_VERDICT; failed closed to REJECTED.",
             "findings": findings or [text[:300] or "Empty second-opinion output"],
         }
 
     all_accept = all(v == "ACCEPT" for v in verdicts)
+    if require_all_reviewers and failed_reviewers:
+        all_accept = False
+        findings.append(f"Required reviewer(s) did not complete cleanly: {', '.join(failed_reviewers)}")
+
     verdict = "APPROVED" if all_accept else "REJECTED"
     verdict_label = ", ".join(verdicts)
     if all_accept:
@@ -101,6 +121,7 @@ def parse_second_opinion_verdict(raw: str) -> dict[str, Any]:
     return {
         "verdict": verdict,
         "operator_verdicts": verdicts,
+        "failed_reviewers": failed_reviewers,
         "summary": summary,
         "findings": findings,
     }
@@ -109,6 +130,16 @@ def parse_second_opinion_verdict(raw: str) -> dict[str, Any]:
 def _second_opinion_enabled() -> bool:
     flag = os.environ.get("OMEGA_SECOND_OPINION", "1").strip().lower()
     return flag not in ("0", "false", "no", "off")
+
+
+def _resolve_second_opinion_bin() -> str | None:
+    so_bin = shutil.which("second-opinion")
+    if so_bin:
+        return so_bin
+    fallback = Path.home() / ".local" / "bin" / "second-opinion"
+    if fallback.is_file() and os.access(fallback, os.X_OK):
+        return str(fallback)
+    return None
 
 
 def _run_second_opinion_review(
@@ -127,7 +158,7 @@ def _run_second_opinion_review(
     Returns a parsed verdict dict, or None when `second-opinion` is unavailable or
     produced no usable verdict (allowing caller to fall through unless strict).
     """
-    so_bin = shutil.which("second-opinion")
+    so_bin = _resolve_second_opinion_bin()
     if not so_bin:
         return None
 
@@ -164,7 +195,7 @@ def _run_second_opinion_review(
     receipt_path: Path | None = None
     omega_dir = repo / "omega"
     if omega_dir.is_dir():
-        reviews_dir = omega_dir / "reviews"
+        reviews_dir = omega_dir / "logs" / "reviews"
         reviews_dir.mkdir(parents=True, exist_ok=True)
         receipt_path = reviews_dir / f"iter-{iteration:02d}-{after_sha[:7]}.md"
         cmd.extend(["--save", str(receipt_path)])
@@ -185,7 +216,7 @@ def _run_second_opinion_review(
     if proc.returncode != 0 and not _VERDICT_RE.search(stdout):
         return None
 
-    parsed = parse_second_opinion_verdict(stdout)
+    parsed = parse_second_opinion_verdict(stdout, require_all_reviewers=(provider == "both"))
     parsed["reviewer"] = reviewer_name
     parsed["reviewer_focus"] = reviewer_focus
     parsed["builder"] = builder_name
