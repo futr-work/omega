@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +19,10 @@ from lib.personas import (
     scan_diff_for_secrets,
     select_reviewer,
 )
+
+_VERDICT_RE = re.compile(r"^\s*(?:\*{0,2})OPERATOR_VERDICT(?:\*{0,2})\s*:\s*([A-Za-z]+)\b", re.MULTILINE | re.IGNORECASE)
+_NONE_BULLET_RE = re.compile(r"^(?:none|n/?a|no blockers?)\.?$", re.IGNORECASE)
+_VALID_SO_PROVIDERS = {"auto", "claude", "codex", "both"}
 
 
 REVIEWER_PROMPT = """You are an **Adversarial Code Reviewer** grading an autonomous coding agent's latest commit.
@@ -48,6 +55,144 @@ def parse_verdict(raw: str) -> dict[str, Any]:
             pass
     verdict = "REJECTED" if "REJECTED" in raw.upper() else "APPROVED"
     return {"verdict": verdict, "summary": raw[:300] or "Review completed.", "findings": []}
+
+
+def parse_second_opinion_verdict(raw: str) -> dict[str, Any]:
+    """Parse markdown output from `second-opinion` into Omega's reviewer verdict schema.
+
+    Fails closed to REJECTED if no OPERATOR_VERDICT is found or if any reviewer section
+    returns anything other than ACCEPT (e.g., REVISE or REJECT).
+    """
+    text = (raw or "").strip()
+    verdicts = [m.group(1).upper() for m in _VERDICT_RE.finditer(text)]
+
+    # Extract concrete blocker bullets under any `### Blockers...` section.
+    findings: list[str] = []
+    in_blockers = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if re.match(r"^#{2,3}\s+", stripped):
+            in_blockers = bool(re.match(r"^###\s+Blockers\b", stripped, re.IGNORECASE))
+            continue
+        if in_blockers and re.match(r"^[-*]\s+", stripped):
+            item = re.sub(r"^[-*]\s+", "", stripped).strip()
+            cleaned = item.strip("() ")
+            if item and not _NONE_BULLET_RE.match(cleaned):
+                findings.append(item)
+
+    if not verdicts:
+        return {
+            "verdict": "REJECTED",
+            "operator_verdicts": [],
+            "summary": "second-opinion returned no OPERATOR_VERDICT; failed closed to REJECTED.",
+            "findings": findings or [text[:300] or "Empty second-opinion output"],
+        }
+
+    all_accept = all(v == "ACCEPT" for v in verdicts)
+    verdict = "APPROVED" if all_accept else "REJECTED"
+    verdict_label = ", ".join(verdicts)
+    if all_accept:
+        summary = f"Cross-family second-opinion passed (OPERATOR_VERDICT: {verdict_label})."
+    elif findings:
+        summary = f"Cross-family second-opinion blocked (OPERATOR_VERDICT: {verdict_label}): {findings[0][:220]}"
+    else:
+        summary = f"Cross-family second-opinion blocked (OPERATOR_VERDICT: {verdict_label})."
+
+    return {
+        "verdict": verdict,
+        "operator_verdicts": verdicts,
+        "summary": summary,
+        "findings": findings,
+    }
+
+
+def _second_opinion_enabled() -> bool:
+    flag = os.environ.get("OMEGA_SECOND_OPINION", "1").strip().lower()
+    return flag not in ("0", "false", "no", "off")
+
+
+def _run_second_opinion_review(
+    repo: Path,
+    before_sha: str,
+    after_sha: str,
+    diff: str,
+    *,
+    iteration: int,
+    reviewer_name: str,
+    reviewer_focus: str,
+    builder_name: str,
+) -> dict[str, Any] | None:
+    """Run clean-context cross-family review via `second-opinion` CLI if available.
+
+    Returns a parsed verdict dict, or None when `second-opinion` is unavailable or
+    produced no usable verdict (allowing caller to fall through unless strict).
+    """
+    so_bin = shutil.which("second-opinion")
+    if not so_bin:
+        return None
+
+    provider = os.environ.get("OMEGA_SECOND_OPINION_PROVIDER", "auto").strip().lower()
+    if provider not in _VALID_SO_PROVIDERS:
+        provider = "auto"
+
+    try:
+        timeout_s = int(os.environ.get("OMEGA_SECOND_OPINION_TIMEOUT", "180"))
+    except ValueError:
+        timeout_s = 180
+    timeout_s = max(30, min(600, timeout_s))
+
+    focus = (
+        f"Persona={reviewer_name} ({reviewer_focus}); builder={builder_name}; "
+        f"commit={before_sha[:7]}..{after_sha[:7]}; check regressions, fake tests, security flaws, safety rails."
+    )
+    payload = (
+        f"# Omega Adversarial Diff Review ({repo.name}: {before_sha[:7]}..{after_sha[:7]})\n\n"
+        f"```diff\n{diff}\n```\n"
+    )
+
+    cmd = [
+        so_bin,
+        "--stdin",
+        "--provider",
+        provider,
+        "--focus",
+        focus,
+        "--timeout",
+        str(timeout_s),
+    ]
+
+    receipt_path: Path | None = None
+    omega_dir = repo / "omega"
+    if omega_dir.is_dir():
+        reviews_dir = omega_dir / "reviews"
+        reviews_dir.mkdir(parents=True, exist_ok=True)
+        receipt_path = reviews_dir / f"iter-{iteration:02d}-{after_sha[:7]}.md"
+        cmd.extend(["--save", str(receipt_path)])
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=payload,
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            timeout=timeout_s + 20,
+        )
+    except Exception:
+        return None
+
+    stdout = proc.stdout or ""
+    if proc.returncode != 0 and not _VERDICT_RE.search(stdout):
+        return None
+
+    parsed = parse_second_opinion_verdict(stdout)
+    parsed["reviewer"] = reviewer_name
+    parsed["reviewer_focus"] = reviewer_focus
+    parsed["builder"] = builder_name
+    parsed["engine"] = f"second-opinion:{provider}"
+    if receipt_path is not None and receipt_path.is_file():
+        parsed["receipt_path"] = str(receipt_path)
+    return parsed
 
 
 def run_adversarial_review(
@@ -105,21 +250,48 @@ def run_adversarial_review(
             "engine": "dry-run",
         }
 
+    engine_pref = os.environ.get("OMEGA_REVIEWER_ENGINE", "auto").strip().lower()
     prompt = render_named_review_prompt(reviewer, resolved_builder, diff)
 
-    # Prefer zero-quota local/Tailnet model if configured and active
-    mstatus = get_models_status()
-    if mstatus.get("local_ready"):
-        local_reply = call_local_model(prompt)
-        if local_reply:
-            parsed = parse_verdict(local_reply)
-            parsed["reviewer"] = reviewer_name
-            parsed["reviewer_focus"] = reviewer_focus
-            parsed["builder"] = resolved_builder
-            parsed["engine"] = f"local:{mstatus.get('active_model')}"
-            return parsed
+    # Stage 1: Prefer zero-quota local/Tailnet model if configured and active
+    if engine_pref in ("auto", "local"):
+        mstatus = get_models_status()
+        if mstatus.get("local_ready"):
+            local_reply = call_local_model(prompt)
+            if local_reply:
+                parsed = parse_verdict(local_reply)
+                parsed["reviewer"] = reviewer_name
+                parsed["reviewer_focus"] = reviewer_focus
+                parsed["builder"] = resolved_builder
+                parsed["engine"] = f"local:{mstatus.get('active_model')}"
+                return parsed
 
-    # Fall back to read-only agy reviewer turn
+    # Stage 2: Clean-context cross-family review via `second-opinion` (Claude/Codex CLI)
+    if engine_pref == "second-opinion" or (engine_pref == "auto" and _second_opinion_enabled()):
+        so_result = _run_second_opinion_review(
+            repo,
+            before_sha,
+            after_sha,
+            diff,
+            iteration=iteration,
+            reviewer_name=reviewer_name,
+            reviewer_focus=reviewer_focus,
+            builder_name=resolved_builder,
+        )
+        if so_result is not None:
+            return so_result
+        if engine_pref == "second-opinion":
+            return {
+                "verdict": "REJECTED",
+                "reviewer": reviewer_name,
+                "reviewer_focus": reviewer_focus,
+                "builder": resolved_builder,
+                "summary": f"Forced second-opinion reviewer unavailable for {reviewer_name}; failed closed to REJECTED.",
+                "findings": ["second-opinion CLI unavailable or returned no usable verdict."],
+                "engine": "second-opinion-fail-closed",
+            }
+
+    # Stage 3: Fall back to read-only agy reviewer turn
     try:
         proc = subprocess.run(
             ["agy", "-p", prompt, "--effort", "high", "--sandbox", "--mode", "plan", "--print-timeout", "5m"],
